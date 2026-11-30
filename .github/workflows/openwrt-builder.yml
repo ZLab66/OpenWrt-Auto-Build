@@ -1,7 +1,7 @@
 
 #
 # 项目名称：OpenWrt-Auto-Build
-# 项目地址：https://github.com/ZhangZhang1128/OpenWrt-Auto-Build
+# 项目地址：https://github.com/ZLab66/OpenWrt-Auto-Build
 # 基于项目：https://github.com/P3TERX/Actions-OpenWrt
 # 文件名称：openwrt-builder.yml
 # 文件用途：通过 GitHub Actions 自动编译 OpenWrt 官方稳定版固件
@@ -10,26 +10,25 @@
 # 本项目基于 MIT 许可证开源
 # 许可证详情请查看仓库根目录下的 LICENSE 文件
 #
-# 文件用途：编译 OpenWrt 官方稳定维护分支并发布固件
-#
 
 name: OpenWrt Builder
 
+# 工作流触发方式
 on:
-  # 接收版本检查器的编译请求
+  # 接收版本检查工作流发来的构建请求
   repository_dispatch:
     types: [openwrt_release]
 
-  # 支持手动运行
+  # 支持手动运行，可指定版本 Tag
   workflow_dispatch:
     inputs:
       tag:
-        description: '指定 OpenWrt 版本 Tag，留空使用最新稳定版'
+        description: '指定 OpenWrt 版本 Tag，留空则使用最新稳定版'
         required: false
         type: string
         default: ''
 
-# 编译、发布和清理工作流记录所需权限
+# 授予工作流发布固件和清理运行记录的权限
 permissions:
   contents: write
   actions: write
@@ -53,29 +52,48 @@ jobs:
     steps:
       # 检出当前配置仓库
       - name: 检出配置仓库
-        uses: actions/checkout@main
+        uses: actions/checkout@v4
 
-      # 确定官方稳定分支和本次编译 Commit
-      - name: 获取 OpenWrt 源码版本
+      # 初始化编译环境
+      - name: 初始化编译环境
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          set -e
+
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo docker image prune --all --force
+          sudo -E apt-get -qq update
+          sudo -E apt-get -qq install build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses5-dev libssl-dev python3-setuptools rsync swig unzip zlib1g-dev file wget jq
+          sudo -E apt-get -qq autoremove --purge
+          sudo -E apt-get -qq clean
+          sudo timedatectl set-timezone "$TZ"
+          sudo mkdir -p /workdir
+          sudo chown "$USER:$(id -gn)" /workdir
+
+      # 确定本次编译的官方版本
+      - name: 获取 OpenWrt 版本
         id: source
         env:
           EVENT_NAME: ${{ github.event_name }}
           DISPATCH_TAG: ${{ github.event.client_payload.tag }}
-          DISPATCH_BRANCH: ${{ github.event.client_payload.branch }}
-          DISPATCH_COMMIT: ${{ github.event.client_payload.commit }}
-          DISPATCH_RELEASE_TAG: ${{ github.event.client_payload.release_tag }}
           MANUAL_TAG: ${{ inputs.tag }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          # 自动触发时使用检查器传来的 Tag
+          set -e
+
+          # 自动触发时使用版本检查器传来的 Tag
           if [ "$EVENT_NAME" = "repository_dispatch" ]; then
             TAG="$DISPATCH_TAG"
           else
+            # 手动运行时使用指定 Tag
             TAG="$MANUAL_TAG"
           fi
 
-          # 未指定版本时获取官方最新正式稳定版
+          # 未指定版本时获取官方最新稳定版
           if [ -z "$TAG" ]; then
+            echo "正在获取 OpenWrt 最新正式稳定版..."
+
             RESPONSE=$(curl -fsSL \
               -H "Authorization: Bearer $GH_TOKEN" \
               -H "Accept: application/vnd.github+json" \
@@ -84,13 +102,13 @@ jobs:
             TAG=$(echo "$RESPONSE" | jq -er '.tag_name')
           fi
 
-          # 验证正式稳定版 Tag
+          # 只允许正式稳定版版本号
           if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "错误：无效的正式版本 Tag：$TAG"
             exit 1
           fi
 
-          # 验证官方 Release
+          # 验证该版本确实存在于 OpenWrt 官方 Releases
           STATUS=$(curl -sS -o /tmp/openwrt-release.json \
             -w '%{http_code}' \
             -H "Authorization: Bearer $GH_TOKEN" \
@@ -103,51 +121,22 @@ jobs:
             exit 1
           fi
 
-          # 根据正式版本号确定维护分支
-          VERSION="${TAG#v}"
-          SERIES="${VERSION%.*}"
-          BRANCH="openwrt-$SERIES"
+          # 确认 Tag 完全一致，且不是草稿或预发布版本
+          jq -e --arg tag "$TAG" \
+            '.tag_name == $tag and .draft == false and .prerelease == false' \
+            /tmp/openwrt-release.json > /dev/null || {
+              echo "错误：该 Tag 不是有效的正式稳定版 Release：$TAG"
+              exit 1
+            }
 
-          # 如果是自动触发，检查传入的分支是否正确
-          if [ -n "$DISPATCH_BRANCH" ] && [ "$DISPATCH_BRANCH" != "$BRANCH" ]; then
-            echo "错误：传入分支与正式版本不匹配"
-            exit 1
-          fi
+          echo "确认 OpenWrt 官方正式稳定版：$TAG"
 
-          # 自动触发使用检查器传来的 Commit
-          if [ "$EVENT_NAME" = "repository_dispatch" ] && [ -n "$DISPATCH_COMMIT" ]; then
-            COMMIT="$DISPATCH_COMMIT"
-          else
-            # 手动运行时获取维护分支最新 Commit
-            COMMIT=$(git ls-remote "$REPO_URL" "refs/heads/$BRANCH" | awk '{print $1}')
-          fi
-
-          if ! [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "错误：无法获取有效的 Commit：$COMMIT"
-            exit 1
-          fi
-
-          # 生成唯一 Release Tag
-          SHORT_COMMIT="${COMMIT:0:12}"
-          RELEASE_TAG="${BRANCH}-${SHORT_COMMIT}"
-
-          # 检查自动触发传来的发布标记
-          if [ -n "$DISPATCH_RELEASE_TAG" ] && [ "$DISPATCH_RELEASE_TAG" != "$RELEASE_TAG" ]; then
-            echo "错误：发布 Tag 与 Commit 不匹配"
-            exit 1
-          fi
-
-          echo "官方稳定版：$TAG"
-          echo "维护分支：$BRANCH"
-          echo "编译 Commit：$COMMIT"
-          echo "发布 Tag：$RELEASE_TAG"
-
-          # 检查是否已经成功发布
+          # 检查当前仓库是否已经成功发布该版本固件
           STATUS=$(curl -sS -o /tmp/release.json \
             -w '%{http_code}' \
             -H "Authorization: Bearer $GH_TOKEN" \
             -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG")
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$TAG")
 
           if [ "$STATUS" = "200" ]; then
             HAS_FIRMWARE=$(jq -r \
@@ -155,108 +144,105 @@ jobs:
               /tmp/release.json)
 
             if [ "$HAS_FIRMWARE" = "true" ]; then
-              echo "该 Commit 已经成功发布，跳过编译：$RELEASE_TAG"
-              echo "skip=true" >> "$GITHUB_OUTPUT"
-              exit 0
+              echo "该版本固件已经成功发布，停止重复编译：$TAG"
+              exit 1
             fi
 
-            echo "已有 Release 但缺少固件，允许重新编译"
+            echo "该版本 Release 尚未包含目标固件，允许继续编译：$TAG"
 
-          elif [ "$STATUS" != "404" ]; then
+          elif [ "$STATUS" = "404" ]; then
+            echo "该版本尚未发布，可以开始编译：$TAG"
+
+          else
             echo "错误：GitHub API 请求失败，HTTP 状态码：$STATUS"
             cat /tmp/release.json
             exit 1
           fi
 
-          # 将版本信息传递给后续步骤
+          # 将版本号传递给后续步骤
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
-          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
-          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
-          echo "skip=false" >> "$GITHUB_OUTPUT"
 
-          echo "SOURCE_TAG=$TAG" >> "$GITHUB_ENV"
-          echo "SOURCE_BRANCH=$BRANCH" >> "$GITHUB_ENV"
-          echo "SOURCE_COMMIT=$COMMIT" >> "$GITHUB_ENV"
-          echo "RELEASE_TAG=$RELEASE_TAG" >> "$GITHUB_ENV"
-
-      # 初始化编译环境
-      - name: 初始化编译环境
-        if: steps.source.outputs.skip != 'true'
-        env:
-          DEBIAN_FRONTEND: noninteractive
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
-          sudo docker image prune --all --force
-          sudo -E apt-get -qq update
-          sudo -E apt-get -qq install build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses5-dev libssl-dev python3-setuptools rsync swig unzip zlib1g-dev file wget
-          sudo -E apt-get -qq autoremove --purge
-          sudo -E apt-get -qq clean
-          sudo timedatectl set-timezone "$TZ"
-          sudo mkdir -p /workdir
-          sudo chown "$USER:$GROUPS" /workdir
-
-      # 下载指定维护分支的准确 Commit
+      # 下载并校验指定版本的官方源码
       - name: 下载 OpenWrt 官方源码
-        if: steps.source.outputs.skip != 'true'
         working-directory: /workdir
+        env:
+          SOURCE_TAG: ${{ steps.source.outputs.tag }}
         run: |
+          set -e
+
           df -hT "$PWD"
 
-          # 先克隆对应维护分支
-          git clone --depth 1 --branch "$SOURCE_BRANCH" "$REPO_URL" openwrt
+          # 只检出指定的官方 Tag
+          git clone --depth 1 --branch "$SOURCE_TAG" "$REPO_URL" openwrt
 
           cd openwrt
 
-          # 获取检查器指定的准确 Commit
-          git fetch --no-tags --depth=1 origin "$SOURCE_COMMIT"
-          git checkout --detach "$SOURCE_COMMIT"
+          # 确认当前源码确实对应指定 Tag
+          git checkout --detach "refs/tags/$SOURCE_TAG"
 
-          # 确认实际源码 Commit
-          ACTUAL_COMMIT=$(git rev-parse HEAD)
+          TAG_COMMIT=$(git rev-parse "refs/tags/$SOURCE_TAG^{commit}")
+          SOURCE_COMMIT=$(git rev-parse HEAD)
 
-          if [ "$ACTUAL_COMMIT" != "$SOURCE_COMMIT" ]; then
-            echo "错误：实际源码 Commit 与目标 Commit 不一致"
+          if [ "$TAG_COMMIT" != "$SOURCE_COMMIT" ]; then
+            echo "错误：源码 Commit 与官方 Tag 不匹配"
+            echo "Tag Commit：$TAG_COMMIT"
+            echo "实际 Commit：$SOURCE_COMMIT"
             exit 1
           fi
 
-          echo "源码 Commit 确认：$ACTUAL_COMMIT"
+          echo "官方源码 Tag：$SOURCE_TAG"
+          echo "官方源码 Commit：$SOURCE_COMMIT"
 
           ln -sf /workdir/openwrt "$GITHUB_WORKSPACE/openwrt"
 
       # 加载自定义 feeds
       - name: 加载自定义 feeds
-        if: steps.source.outputs.skip != 'true'
         run: |
-          [ -e "$FEEDS_CONF" ] && mv "$FEEDS_CONF" openwrt/feeds.conf.default
+          set -e
+
+          if [ -e "$FEEDS_CONF" ]; then
+            mv "$FEEDS_CONF" openwrt/feeds.conf.default
+          fi
+
           chmod +x "$DIY_P1_SH"
           cd openwrt
           "$GITHUB_WORKSPACE/$DIY_P1_SH"
 
       # 更新 feeds
       - name: 更新 feeds
-        if: steps.source.outputs.skip != 'true'
-        run: cd openwrt && ./scripts/feeds update -a
+        run: |
+          cd openwrt
+          ./scripts/feeds update -a
 
       # 安装 feeds
       - name: 安装 feeds
-        if: steps.source.outputs.skip != 'true'
-        run: cd openwrt && ./scripts/feeds install -a
+        run: |
+          cd openwrt
+          ./scripts/feeds install -a
 
       # 加载自定义配置和插件
       - name: 加载自定义配置
-        if: steps.source.outputs.skip != 'true'
         run: |
-          [ -e files ] && mv files openwrt/files
-          [ -e "$CONFIG_FILE" ] && mv "$CONFIG_FILE" openwrt/.config
+          set -e
+
+          if [ -e files ]; then
+            mv files openwrt/files
+          fi
+
+          if [ -e "$CONFIG_FILE" ]; then
+            mv "$CONFIG_FILE" openwrt/.config
+          fi
+
           chmod +x "$DIY_P2_SH"
           cd openwrt
           "$GITHUB_WORKSPACE/$DIY_P2_SH"
 
       # 下载软件包源码
       - name: 下载软件包
-        if: steps.source.outputs.skip != 'true'
+        id: package
         run: |
+          set -e
+
           cd openwrt
           make defconfig
           make download -j8
@@ -266,10 +252,11 @@ jobs:
       # 编译固件
       - name: 编译固件
         id: compile
-        if: steps.source.outputs.skip != 'true'
         run: |
+          set -e
+
           cd openwrt
-          echo "$(nproc) 线程开始编译"
+          echo -e "$(nproc) 线程开始编译"
 
           # 第一次使用全部 CPU 线程编译
           if make -j"$(nproc)"; then
@@ -283,60 +270,78 @@ jobs:
           elif make -j1 V=s; then
             echo "详细日志模式编译成功"
 
+          # 三次全部失败，明确终止工作流
           else
             echo "错误：三次编译均失败"
             exit 1
           fi
 
-          echo "status=success" >> "$GITHUB_OUTPUT"
-
           # 获取设备名称
-          grep '^CONFIG_TARGET.*DEVICE.*=y' .config | sed -r 's/.*DEVICE_(.*)=y/\1/' > DEVICE_NAME
-          [ -s DEVICE_NAME ] && echo "DEVICE_NAME=_$(cat DEVICE_NAME)" >> "$GITHUB_ENV"
+          DEVICE_NAME=$(sed -n 's/^CONFIG_TARGET.*DEVICE_\(.*\)=y/\1/p' .config | head -n 1)
+
+          DEVICE_SUFFIX=""
+          if [ -n "$DEVICE_NAME" ]; then
+            DEVICE_SUFFIX="_$DEVICE_NAME"
+          fi
 
           # 记录编译时间
-          echo "FILE_DATE=_$(date +"%Y%m%d%H%M")" >> "$GITHUB_ENV"
+          FILE_DATE="_$(date +"%Y%m%d%H%M")"
+
+          # 将编译信息传递给后续步骤
+          echo "device_name=$DEVICE_SUFFIX" >> "$GITHUB_OUTPUT"
+          echo "file_date=$FILE_DATE" >> "$GITHUB_OUTPUT"
+          echo "status=success" >> "$GITHUB_OUTPUT"
 
       # 检查磁盘空间
       - name: 检查磁盘空间
-        if: always() && !cancelled() && steps.source.outputs.skip != 'true'
+        if: (!cancelled())
         run: df -hT
 
       # 上传完整 bin 目录（默认关闭）
       - name: 上传 bin 目录
-        uses: actions/upload-artifact@main
+        uses: actions/upload-artifact@v4
         if: steps.compile.outputs.status == 'success' && env.UPLOAD_BIN_DIR == 'true'
         with:
-          name: OpenWrt_bin${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
+          name: OpenWrt_bin${{ steps.compile.outputs.device_name }}${{ steps.compile.outputs.file_date }}
           path: openwrt/bin
 
       # 整理固件文件
       - name: 整理固件文件
         id: organize
-        if: steps.compile.outputs.status == 'success' && env.UPLOAD_FIRMWARE == 'true'
+        if: steps.compile.outputs.status == 'success' && env.UPLOAD_FIRMWARE == 'true' && !cancelled()
         run: |
+          set -e
+
           cd openwrt/bin/targets/*/*
           rm -rf packages
-          echo "FIRMWARE=$PWD" >> "$GITHUB_ENV"
+
+          # 记录固件目录
+          echo "firmware_dir=$PWD" >> "$GITHUB_OUTPUT"
           echo "status=success" >> "$GITHUB_OUTPUT"
 
       # 上传固件目录作为构建附件
       - name: 上传固件目录
-        uses: actions/upload-artifact@main
-        if: steps.organize.outputs.status == 'success'
+        uses: actions/upload-artifact@v4
+        if: steps.organize.outputs.status == 'success' && !cancelled()
         with:
-          name: OpenWrt_firmware${{ env.DEVICE_NAME }}${{ env.FILE_DATE }}
-          path: ${{ env.FIRMWARE }}
+          name: OpenWrt_firmware${{ steps.compile.outputs.device_name }}${{ steps.compile.outputs.file_date }}
+          path: ${{ steps.organize.outputs.firmware_dir }}
 
       # 准备 Release 文件
       - name: 准备 Release 文件
         id: tag
         if: steps.organize.outputs.status == 'success' && env.UPLOAD_RELEASE == 'true'
+        env:
+          SOURCE_TAG: ${{ steps.source.outputs.tag }}
+          FIRMWARE: ${{ steps.organize.outputs.firmware_dir }}
         run: |
-          # 只选择 Combined EFI 压缩镜像
+          set -e
+
+          # 只选择 x86_64 Generic EFI 压缩镜像
           RELEASE_FILE=$(find "$FIRMWARE" -maxdepth 1 -type f \
             -name '*combined-efi.img.gz' -print -quit)
 
+          # 没有找到目标固件则停止发布
           if [ -z "$RELEASE_FILE" ]; then
             echo "错误：没有找到 combined-efi.img.gz 压缩镜像"
             echo "请检查 .config 中的镜像输出配置"
@@ -345,13 +350,12 @@ jobs:
 
           echo "准备发布文件：$RELEASE_FILE"
           echo "release_file=$RELEASE_FILE" >> "$GITHUB_OUTPUT"
-          echo "release_tag=$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$SOURCE_TAG" >> "$GITHUB_OUTPUT"
 
           # 生成 Release 说明
           cat > release.txt << EOF
           OpenWrt 官方稳定版：$SOURCE_TAG
-          维护分支：$SOURCE_BRANCH
-          源码 Commit：$SOURCE_COMMIT
+
           目标平台：x86_64 Generic
           固件格式：SquashFS Combined EFI
           编译来源：OpenWrt 官方仓库
@@ -361,7 +365,7 @@ jobs:
 
       # 发布固件到 GitHub Releases
       - name: 发布固件到 GitHub Releases
-        uses: softprops/action-gh-release@master
+        uses: softprops/action-gh-release@v2
         if: steps.tag.outputs.status == 'success'
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -375,7 +379,6 @@ jobs:
 
       # 清理旧的工作流运行记录
       - name: 清理工作流运行记录
-        if: always()
         uses: Mattraks/delete-workflow-runs@main
         with:
           retain_days: 0

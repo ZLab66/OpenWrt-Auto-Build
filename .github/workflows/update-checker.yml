@@ -139,4 +139,4 @@ jobs:
             "https://api.github.com/repos/$GITHUB_REPOSITORY/dispatches" \
             -d "$PAYLOAD"
 
-          echo "已成功发送构建请求：$T
+          echo "已成功发送构建请求：$TAG"
